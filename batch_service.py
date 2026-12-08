@@ -1,5 +1,6 @@
 """Persistent document batches using the existing Algoritmi OCR processor."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -12,6 +13,10 @@ from admissions import GRADE_FIELD, OCR_RESULT_VERSION, manual, project, stage_s
 from core import CERTIFICATE_TYPES, DOCUMENT_TYPES
 from document_review import apply_review
 from uploads import Problem, prepare_upload, MAX_FILES
+
+
+class SubmissionConflict(Problem):
+    pass
 
 
 class BatchService:
@@ -30,6 +35,7 @@ class BatchService:
         self.db.execute('''CREATE TABLE IF NOT EXISTS lk_ocr (
             applicant TEXT, fingerprint TEXT, full INTEGER, analysis TEXT NOT NULL,
             PRIMARY KEY (applicant, fingerprint, full))''')
+        self.db.execute('CREATE TABLE IF NOT EXISTS idempotent_batches (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, batch TEXT NOT NULL)')
         self.db.execute("UPDATE documents SET status='interrupted' WHERE status='processing'")
         self.db.commit()
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='archive-ocr')
@@ -55,24 +61,59 @@ class BatchService:
                         (status, document['revision'], json.dumps(payload, ensure_ascii=False), document['id']))
         self.db.commit()
 
-    def submit(self, raw, filename, kind='auto'):
+    def replay(self, submission):
+        if submission is None:
+            return None
+        key, fingerprint = submission
+        with self.lock:
+            row = self.db.execute(
+                'SELECT fingerprint, batch FROM idempotent_batches WHERE key=?', (key,)
+            ).fetchone()
+            if row is None:
+                return None
+            if row['fingerprint'] != fingerprint:
+                raise SubmissionConflict('Idempotency-Key уже использован для другого запроса.')
+            return self.batch_result(row['batch'])
+
+    def submit(self, raw, filename, kind='auto', *, idempotency_key=None):
         if kind != 'auto' and kind not in DOCUMENT_TYPES:
             raise Problem('Неизвестный тип документа.')
+        submission = None
+        if idempotency_key is not None:
+            digest = hashlib.sha256(json.dumps(['upload', filename, kind]).encode() + b'\0')
+            digest.update(raw)
+            submission = (idempotency_key, digest.hexdigest())
+            replay = self.replay(submission)
+            if replay is not None:
+                return replay
         with tempfile.TemporaryDirectory(prefix='.staging-', dir=self.root) as staging:
             groups, skipped = prepare_upload(raw, filename, Path(staging))
             for group in groups:
                 group['requested_type'] = kind
-            return self.enqueue(groups, skipped)
+            return self.enqueue(groups, skipped, submission=submission)
 
-    def submit_lk(self, data):
+    def submit_lk(self, data, *, idempotency_key=None):
+        submission = None
+        if idempotency_key is not None:
+            digest = hashlib.sha256(b'lk\0')
+            for chunk in json.JSONEncoder(sort_keys=True, separators=(',', ':')).iterencode(data):
+                digest.update(chunk.encode())
+            submission = (idempotency_key, digest.hexdigest())
+            replay = self.replay(submission)
+            if replay is not None:
+                return replay
         with tempfile.TemporaryDirectory(prefix='.staging-', dir=self.root) as staging:
             applicant, groups = stage_submission(data, Path(staging))
-            return self.enqueue(groups, [], applicant)
+            return self.enqueue(groups, [], applicant, submission=submission)
 
-    def enqueue(self, groups, skipped, applicant=None):
+    def enqueue(self, groups, skipped, applicant=None, *, submission=None):
         batch = str(uuid.uuid4())
         created = []
         with self.lock:
+            # Recheck after staging: another request may have accepted this key.
+            replay = self.replay(submission)
+            if replay is not None:
+                return replay
             pending = self.db.execute("SELECT COUNT(*) FROM documents WHERE status IN ('queued','processing','interrupted')").fetchone()[0]
             if pending + len(groups) > MAX_FILES:
                 raise Problem('В очереди уже 200 документов. Дождитесь завершения обработки.')
@@ -101,6 +142,8 @@ class BatchService:
                         payload['lk'] = lk
                     self.db.execute('INSERT INTO documents VALUES (?,?,?,?,?,?)',
                                     (document_id, batch, n, 'queued', 0, json.dumps(payload, ensure_ascii=False)))
+                if submission is not None:
+                    self.db.execute('INSERT INTO idempotent_batches VALUES (?,?,?)', (*submission, batch))
                 self.db.commit()
             except Exception:
                 self.db.rollback()

@@ -4,6 +4,7 @@ import base64
 import binascii
 import json
 import os
+import re
 import secrets
 from urllib.parse import urlparse
 from pathlib import Path
@@ -18,10 +19,11 @@ from ocr_process import shutdown_workers
 from ocr_worker import native_tesseract, tesseract_node
 from uploads import MAX_FILE, MAX_UPLOAD, Problem, unpack_archive
 from http_uploads import HTTPProblem, read_body, read_upload
-from batch_service import BatchService
+from batch_service import BatchService, SubmissionConflict
 
 ROOT = Path(__file__).resolve().parent
 MAX_BODY = 29 * 1024 * 1024
+IDEMPOTENCY_KEY = re.compile(r'[A-Za-z0-9._:-]{1,128}')
 OCR_LOCK = threading.Lock()
 
 def tesseract_js_available():
@@ -135,12 +137,17 @@ class Handler(BaseHTTPRequestHandler):
                 raw, filename = read_upload(self)
                 return self.send(200, unpack_archive(raw, filename))
             if self.command == 'POST' and path == '/api/v1/batches':
+                keys = self.headers.get_all('Idempotency-Key', [])
+                if keys and (len(keys) != 1 or not IDEMPOTENCY_KEY.fullmatch(keys[0])):
+                    raise HTTPProblem('Idempotency-Key: от 1 до 128 букв A-Z, цифр или символов . _ : -.')
+                key = keys[0] if keys else None
                 mime = self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower()
                 if mime == 'application/json':
-                    result = service.submit_lk(json.loads(read_body(self, MAX_UPLOAD * 4 // 3 + 1024 * 1024)))
+                    data = json.loads(read_body(self, MAX_UPLOAD * 4 // 3 + 1024 * 1024))
+                    result = service.submit_lk(data, idempotency_key=key)
                 else:
                     raw, filename = read_upload(self)
-                    result = service.submit(raw, filename)
+                    result = service.submit(raw, filename, idempotency_key=key)
                 return self.send(202, result, headers={'Location': result['results_url'], 'Retry-After': '2'})
             if self.command == 'GET' and len(parts) == 4 and parts[:3] == ['api', 'v1', 'batches']:
                 try:
@@ -160,6 +167,8 @@ class Handler(BaseHTTPRequestHandler):
             raise HTTPProblem('Ресурс API не найден.', 404)
         except HTTPProblem as error:
             return self.send(error.status, {'error': str(error)})
+        except SubmissionConflict as error:
+            return self.send(409, {'error': str(error)})
         except Problem as error:
             return self.send(400, {'error': str(error)})
         except (ValueError, TypeError, KeyError):
